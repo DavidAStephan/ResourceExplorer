@@ -9,7 +9,8 @@
 ##   Rscript run.R              # normal run, skip steps whose rds is up-to-date
 ##   Rscript run.R --force      # force rerun of every step
 ##   Rscript run.R --no-report  # skip the briefing HTML render
-##   Rscript run.R --ci         # exit non-zero if every ingest landed on stale cache
+##   Rscript run.R --refresh    # re-fetch every external source, keep derived caching
+##   Rscript run.R --ci         # always re-fetch; exit non-zero if ingest is stale
 
 suppressPackageStartupMessages({
   library(dplyr)
@@ -33,6 +34,12 @@ args <- commandArgs(trailingOnly = TRUE)
 FORCE       <- "--force"     %in% args
 SKIP_REPORT <- "--no-report" %in% args
 CI_MODE     <- "--ci"        %in% args
+# Ingest steps re-fetch in CI regardless of file mtimes. The weekly
+# workflow restores warehouse rds files from the `data` branch with
+# `cp -R`, which stamps them newer than the freshly checked-out
+# config.R -- so the mtime check below always said "cached" and every
+# weekly run from 2026-05-20 to 2026-12-01 silently served May data.
+REFRESH     <- "--refresh"   %in% args || CI_MODE
 RUN_STARTED <- Sys.time()
 
 # --- skip-if-up-to-date helpers --------------------------------------------
@@ -57,6 +64,7 @@ RUN_STARTED <- Sys.time()
 run_step <- function(name, fn, deps = character(0), force = FORCE,
                      is_ingest = FALSE) {
   out_path <- wh_path(name, cfg)
+  if (is_ingest && REFRESH) force <- TRUE
   if (!force && .step_cached(out_path, deps, include_code = !is_ingest)) {
     log_info("skip %-34s (cached)", name)
     return(wh_read(name, cfg))
@@ -271,11 +279,12 @@ if (CI_MODE) {
   } else {
     NULL
   }
-  # No rows: every ingest step was skipped via the rds-mtime cache. That
-  # only happens locally on a warm checkout -- a CI worker always starts
-  # cold, so we treat the empty case as clean.
+  # --ci forces every ingest step, so no rows means the ingest never ran.
+  # (This used to be treated as clean on the assumption that CI starts
+  # cold; it doesn't -- state is restored from the `data` branch.)
   if (is.null(this_run) || nrow(this_run) == 0L) {
-    log_info("ci: no ingest steps executed this run (all rds-cached)")
+    log_warn("ci: no ingest steps logged a run -- exiting non-zero")
+    quit(status = 1L, save = "no")
   } else {
     fresh <- sum(this_run$status == "ok")
     stale <- sum(this_run$status %in% c("cached", "error"))
@@ -283,6 +292,17 @@ if (CI_MODE) {
              fresh, stale)
     if (fresh == 0L) {
       log_warn("ci: every external fetch landed on stale cache -- exiting non-zero")
+      quit(status = 1L, save = "no")
+    }
+    # PortWatch is the nowcast's only within-quarter signal: a stale
+    # PortWatch with fresh everything-else still freezes the nowcast.
+    pw_ok <- dplyr::filter(runs, .data$source == "portwatch",
+                           .data$status == "ok")
+    pw_age <- if (nrow(pw_ok) == 0L) Inf else
+      as.numeric(difftime(Sys.time(), max(pw_ok$started_at), units = "days"))
+    if (pw_age > 7) {
+      log_warn("ci: portwatch last fresh fetch %.1f days ago -- exiting non-zero",
+               pw_age)
       quit(status = 1L, save = "no")
     }
   }

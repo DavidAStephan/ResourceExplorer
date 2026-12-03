@@ -76,3 +76,23 @@ test_that("parse_disr_table16 handles all-NA data rows as zero-row output", {
                                                           unit = "kt")))
   expect_equal(nrow(out), 0L)
 })
+
+test_that("disr_candidate_releases walks back over canonical release months", {
+  rel <- disr_candidate_releases(as.Date("2026-12-03"), max_look_back = 4L)
+  got <- vapply(rel, function(r) sprintf("%s-%d", r$month, r$year), "")
+  expect_equal(got, c("december-2026", "september-2026", "june-2026",
+                      "march-2026", "december-2025"))
+  # Before the March release, the newest candidate is last December.
+  rel2 <- disr_candidate_releases(as.Date("2026-02-10"), max_look_back = 1L)
+  expect_equal(rel2[[1]]$month, "december")
+  expect_equal(rel2[[1]]$year, 2025L)
+})
+
+test_that("disr_upload_folders covers the release month and the two after", {
+  # Regression: June 2026 was uploaded to 2026-07/, September 2026 to
+  # 2026-10/. Probing only the release month pinned us to Dec 2025.
+  expect_equal(disr_upload_folders(6L, 2026L),
+               c("2026-06", "2026-07", "2026-08"))
+  expect_equal(disr_upload_folders(12L, 2025L),
+               c("2025-12", "2026-01", "2026-02"))
+})
