@@ -72,59 +72,121 @@ default_disr_rows <- function() {
 
 #' Discover the most recent DISR REQ historical-data xlsx
 #'
-#' Walks backwards from the current month trying canonical release months
-#' (March, June, September, December) and returning the first URL that
-#' responds 200 OK.
+#' Walks backwards from the current month over canonical release months
+#' (March, June, September, December). For each candidate release it
+#' tries, in order:
+#'
+#' 1. Scraping the publication page
+#'    (`/publications/resources-and-energy-quarterly-<month>-<year>`) for
+#'    the `...-historical-data.xlsx` link. This is the authoritative
+#'    source and is immune to the upload-folder drift below.
+#' 2. Probing the upload folder for the release month and the two months
+#'    after it. DISR's upload folder is the month the file was *uploaded*,
+#'    not the release month: December 2025 sat in `2025-12/`, but June
+#'    2026 is in `2026-07/` and September 2026 in `2026-10/`. Probing only
+#'    the release month silently pinned the pipeline to the December 2025
+#'    release from May to December 2026.
 #'
 #' @keywords internal
-disr_latest_url <- function(max_look_back = 6L) {
-  quarter_months <- c("march", "june", "september", "december")
-  today <- Sys.Date()
-
-  candidates <- character(0)
-  for (k in 0:max_look_back) {
-    d <- seq(today, length.out = 2, by = sprintf("-%d months", 3L * k))[2]
-    y <- as.integer(format(d, "%Y"))
-    m <- as.integer(format(d, "%m"))
-    # Snap back to the most recent canonical release month <= m
-    release_month <- dplyr::case_when(
-      m >= 12L ~ "december",
-      m >=  9L ~ "september",
-      m >=  6L ~ "june",
-      m >=  3L ~ "march",
-      TRUE     ~ "december"
-    )
-    release_year <- if (release_month == "december" && m < 12L) y - 1L else y
-    release_ym <- sprintf("%04d-%02d",
-                           release_year,
-                           switch(release_month,
-                                  march = 3L, june = 6L,
-                                  september = 9L, december = 12L))
-    url <- sprintf(
-      "https://www.industry.gov.au/sites/default/files/%s/resources-and-energy-quarterly-%s-%d-historical-data.xlsx",
-      release_ym, release_month, release_year
-    )
-    candidates <- c(candidates, url)
-  }
-  candidates <- unique(candidates)
-
-  # industry.gov.au misbehaves with httr2's default HTTP/2 handshake
-  # (times out with 0 bytes). Use `{curl}` directly -- it negotiates
-  # cleanly with the same server. Try each URL with `nobody = TRUE` for
-  # a HEAD-equivalent that doesn't pull the 3MB body.
-  for (url in candidates) {
-    ok <- tryCatch({
-      h <- curl::new_handle(nobody = TRUE, connecttimeout = 10L,
-                             timeout = 15L, followlocation = TRUE)
-      resp <- curl::curl_fetch_memory(url, handle = h)
-      resp$status_code >= 200L && resp$status_code < 400L
-    }, error = function(e) FALSE)
-    if (isTRUE(ok)) {
+disr_latest_url <- function(max_look_back = 6L, today = Sys.Date()) {
+  for (rel in disr_candidate_releases(today, max_look_back)) {
+    url <- disr_scrape_publication_page(rel$month, rel$year)
+    if (is.null(url)) {
+      for (folder in disr_upload_folders(rel$month_num, rel$year)) {
+        cand <- sprintf(
+          "https://www.industry.gov.au/sites/default/files/%s/resources-and-energy-quarterly-%s-%d-historical-data.xlsx",
+          folder, rel$month, rel$year
+        )
+        if (disr_url_ok(cand)) {
+          url <- cand
+          break
+        }
+      }
+    }
+    if (!is.null(url)) {
       log_info("disr_latest_url: using %s", url)
       return(url)
     }
   }
   NULL
+}
+
+#' Candidate REQ releases, newest first.
+#'
+#' @return List of lists with `month` (slug), `month_num`, `year`.
+#' @keywords internal
+disr_candidate_releases <- function(today = Sys.Date(), max_look_back = 6L) {
+  month_slugs <- c(`3` = "march", `6` = "june", `9` = "september",
+                   `12` = "december")
+  y <- as.integer(format(today, "%Y"))
+  m <- as.integer(format(today, "%m"))
+  # Most recent canonical release month <= today.
+  rm <- max(c(3L, 6L, 9L, 12L)[c(3L, 6L, 9L, 12L) <= m], 0L)
+  if (rm == 0L) {
+    rm <- 12L
+    y <- y - 1L
+  }
+  out <- vector("list", max_look_back + 1L)
+  for (k in seq_along(out)) {
+    out[[k]] <- list(month = unname(month_slugs[as.character(rm)]),
+                     month_num = rm, year = y)
+    rm <- rm - 3L
+    if (rm <= 0L) {
+      rm <- 12L
+      y <- y - 1L
+    }
+  }
+  out
+}
+
+#' Upload-folder (`YYYY-MM`) candidates for a release: release month + 2.
+#' @keywords internal
+disr_upload_folders <- function(month_num, year) {
+  d <- as.Date(sprintf("%04d-%02d-01", year, month_num))
+  format(seq(d, by = "month", length.out = 3L), "%Y-%m")
+}
+
+#' Scrape a REQ publication page for its historical-data xlsx link.
+#' @return Absolute URL, or `NULL` if the page or link is missing.
+#' @keywords internal
+disr_scrape_publication_page <- function(month, year) {
+  page <- sprintf(
+    "https://www.industry.gov.au/publications/resources-and-energy-quarterly-%s-%d",
+    month, year
+  )
+  html <- tryCatch({
+    h <- curl::new_handle(connecttimeout = 10L, timeout = 30L,
+                          followlocation = TRUE)
+    resp <- curl::curl_fetch_memory(page, handle = h)
+    if (resp$status_code != 200L) return(NULL)
+    rawToChar(resp$content)
+  }, error = function(e) NULL)
+  if (is.null(html)) return(NULL)
+  pattern <- sprintf(
+    'href="([^"]*resources-and-energy-quarterly-%s-%d-historical-data\\.xlsx)"',
+    month, year
+  )
+  m <- regmatches(html, regexec(pattern, html))[[1]]
+  if (length(m) < 2L) return(NULL)
+  href <- m[2]
+  if (startsWith(href, "/")) href <- paste0("https://www.industry.gov.au", href)
+  href
+}
+
+#' HEAD-equivalent check that a URL resolves.
+#'
+#' industry.gov.au misbehaves with httr2's default HTTP/2 handshake
+#' (times out with 0 bytes). Use `{curl}` directly with `nobody = TRUE`
+#' so we don't pull the 3MB body.
+#' @keywords internal
+disr_url_ok <- function(url) {
+  ok <- tryCatch({
+    h <- curl::new_handle(nobody = TRUE, connecttimeout = 10L,
+                          timeout = 15L, followlocation = TRUE)
+    resp <- curl::curl_fetch_memory(url, handle = h)
+    resp$status_code >= 200L && resp$status_code < 400L
+  }, error = function(e) FALSE)
+  isTRUE(ok)
 }
 
 #' Download a binary URL to a local path.

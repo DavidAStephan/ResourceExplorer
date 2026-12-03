@@ -121,6 +121,7 @@ pull_portwatch_pages <- function(cfg) {
       resp   <- httr2::req_perform(req)
       body   <- httr2::resp_body_string(resp)
       parsed <- jsonlite::fromJSON(body, simplifyVector = TRUE)
+      portwatch_stop_on_error(parsed, sprintf("query portid=%s", pid))
       page   <- parse_portwatch_features(body)
       acc[[length(acc) + 1L]] <- page
       total_port_rows <- total_port_rows + nrow(page)
@@ -140,38 +141,82 @@ pull_portwatch_pages <- function(cfg) {
   dplyr::bind_rows(acc)
 }
 
-#' List unique portids in scope via a distinct-values query.
+#' List unique portids in scope.
+#'
+#' Reads `portid` off every row in a recent window (`window_days`) and
+#' de-duplicates locally. The layer carries one row per port per day, so
+#' a short window enumerates every active port in a few pages.
+#'
+#' **Why not `returnDistinctValues`**: from mid-2026 the IMF layer rejects
+#' distinct-value (and group-by statistics) queries with HTTP 400
+#' "Invalid query parameters". The old code read the error body as "no
+#' features", returned zero ports, and every fetch fell back to the May
+#' 2026 cache under a misleading "likely rate-limited" warning.
 #'
 #' @keywords internal
-portwatch_list_portids <- function(base, countries, cfg) {
+portwatch_list_portids <- function(base, countries, cfg,
+                                   window_days = 45L,
+                                   today = Sys.Date()) {
   country_list <- paste(sprintf("'%s'", countries), collapse = ",")
-  where <- sprintf("ISO3 IN (%s)", country_list)
-
-  req <- make_request(
-    file.path(base, "query"),
-    max_attempts    = cfg$portwatch$retry$max_attempts %||% 3,
-    backoff_seconds = cfg$portwatch$retry$backoff_seconds %||% 5
-  ) |>
-    httr2::req_url_query(
-      where                = where,
-      outFields            = "portid",
-      returnDistinctValues = "true",
-      returnGeometry       = "false",
-      f                    = "json",
-      resultRecordCount    = 2000
-    )
-
-  body   <- httr2::resp_body_string(httr2::req_perform(req))
-  parsed <- jsonlite::fromJSON(body, simplifyVector = TRUE)
-  if (is.null(parsed$features) || length(parsed$features) == 0) {
-    return(character(0))
+  where <- sprintf("ISO3 IN (%s) AND date >= DATE '%s'", country_list,
+                   format(today - window_days, "%Y-%m-%d"))
+  page_size <- cfg$portwatch$page_size %||% 1000
+  ids <- character(0)
+  offset <- 0L
+  repeat {
+    req <- make_request(
+      file.path(base, "query"),
+      max_attempts    = cfg$portwatch$retry$max_attempts %||% 3,
+      backoff_seconds = cfg$portwatch$retry$backoff_seconds %||% 5
+    ) |>
+      httr2::req_url_query(
+        where             = where,
+        outFields         = "portid",
+        returnGeometry    = "false",
+        f                 = "json",
+        resultOffset      = offset,
+        resultRecordCount = page_size
+      )
+    body   <- httr2::resp_body_string(httr2::req_perform(req))
+    parsed <- jsonlite::fromJSON(body, simplifyVector = TRUE)
+    portwatch_stop_on_error(parsed, "list portids")
+    n <- 0L
+    if (!is.null(parsed$features) && length(parsed$features) > 0) {
+      attrs <- if (is.data.frame(parsed$features$attributes)) {
+        parsed$features$attributes
+      } else {
+        parsed$features
+      }
+      ids <- c(ids, as.character(attrs$portid))
+      n <- nrow(attrs)
+    }
+    more <- isTRUE(parsed$exceededTransferLimit) ||
+            (is.null(parsed$exceededTransferLimit) && n >= page_size)
+    if (!more || n == 0L) break
+    offset <- offset + page_size
   }
-  attrs <- if (is.data.frame(parsed$features$attributes)) {
-    parsed$features$attributes
-  } else {
-    parsed$features
+  ids <- sort(unique(ids[!is.na(ids)]))
+  if (length(ids) == 0L) {
+    stop(sprintf("portwatch: no ports found for %s since %s",
+                 country_list, format(today - window_days)), call. = FALSE)
   }
-  sort(unique(as.character(attrs$portid)))
+  ids
+}
+
+#' Raise if an ArcGIS JSON body is an error envelope.
+#'
+#' ArcGIS returns HTTP 200 with `{"error": {...}}` for bad queries, so
+#' `httr2` never sees a failure. Surface it instead of treating it as an
+#' empty result.
+#' @keywords internal
+portwatch_stop_on_error <- function(parsed, context) {
+  if (!is.null(parsed$error)) {
+    msg <- paste(c(parsed$error$message, unlist(parsed$error$details)),
+                 collapse = " ")
+    stop(sprintf("portwatch %s: ArcGIS error %s: %s", context,
+                 parsed$error$code %||% "?", msg), call. = FALSE)
+  }
+  invisible(parsed)
 }
 
 #' Parse an ArcGIS FeatureServer JSON body into a wide per-port-day tibble.

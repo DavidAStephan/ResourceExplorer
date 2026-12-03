@@ -197,3 +197,15 @@ test_that("fetch_portwatch_tonnage falls back to cache on HTTP failure", {
   expect_equal(out$commodity, "iron_ore")
   expect_equal(out$tonnage, 1000)
 })
+
+test_that("portwatch_stop_on_error raises on an ArcGIS error envelope", {
+  # ArcGIS answers bad queries with HTTP 200 + {"error": ...}. This used
+  # to be read as "no features", so a rejected port-list query looked
+  # like zero ports and every fetch fell back to stale cache.
+  body <- '{"error":{"code":400,"message":"","details":["Unable to perform query. Please check your parameters."]}}'
+  parsed <- jsonlite::fromJSON(body, simplifyVector = TRUE)
+  expect_error(portwatch_stop_on_error(parsed, "list portids"),
+               "ArcGIS error 400.*Unable to perform query")
+  ok <- jsonlite::fromJSON('{"features":[]}', simplifyVector = TRUE)
+  expect_silent(portwatch_stop_on_error(ok, "list portids"))
+})
